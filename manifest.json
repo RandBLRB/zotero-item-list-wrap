@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Zotero 条目列表换行",
+  "version": "1.0.1",
+  "description": "在 Zotero 主窗口的条目列表中，按列设置自动换行和最大显示行数。",
+  "applications": {
+    "zotero": {
+      "id": "item-list-word-wrap@zotero-addon.local",
+      "strict_min_version": "9.0.2",
+      "strict_max_version": "9.0.2",
+      "update_url": "https://example.invalid/zotero-item-list-wrap/updates.json"
+    }
+  }
+}
