@@ -3,6 +3,9 @@
 const PREF = "extensions.zotero.itemListWordWrap.settings";
 const MENU_ID = "zotero-item-list-word-wrap";
 const WRAP_CLASS = "zotero-item-list-wrap-text";
+const ACTIVE_CLASS = "zotero-item-list-wrap-active";
+const REMARK_CELL_CLASS = "zotero-item-list-wrap-remark";
+const LINES_PROPERTY = "--zotero-item-list-wrap-lines";
 const MIN_LINES = 1;
 const MAX_LINES = 20;
 const DEFAULT_LINES = 3;
@@ -40,9 +43,7 @@ function saveSettings(changes) {
   settings = next;
 
   for (const state of windows.values()) {
-    if (state.table) {
-      refreshRows(state.table);
-    }
+    state.refresh?.();
   }
 }
 
@@ -51,10 +52,8 @@ function isTextColumn(column) {
 }
 
 function wrapCell(cell) {
-  // Style's Remark cell contains both a display span and an inline editor.
-  // Wrap the display span directly so Style can still switch to its editor.
-  let text = cell.querySelector(":scope > .remark-span, :scope > .cell-text > .remark-span")
-    || cell.querySelector(":scope > .cell-text");
+  const remark = cell.querySelector(":scope > .remark-span, :scope > .cell-text > .remark-span");
+  let text = remark || cell.querySelector(`:scope > .${WRAP_CLASS}, :scope > .cell-text`);
   if (!text) {
     // Plain text and simple inline formatting can share one wrapping box.
     // Leave interactive or icon-rendered cells to their original renderer.
@@ -71,61 +70,283 @@ function wrapCell(cell) {
   if (!text.textContent.trim()) return;
 
   text.classList.add(WRAP_CLASS);
-  text.style.setProperty("--zotero-item-list-wrap-lines", settings.lines);
+  if (remark) cell.classList.add(REMARK_CELL_CLASS);
   if (!cell.hasAttribute("title") && !text.hasAttribute("title")) {
     text.title = text.textContent.trim();
   }
+  return text;
 }
 
-function refreshRows(table) {
-  const list = table._jsWindow;
-  if (!list) return;
-  const originalHeight = table._rowHeight;
-  const firstRow = Math.max(0, list.getFirstVisibleRow());
+function patchMethod(object, name, wrap) {
+  const original = object[name];
+  const hadOwnMethod = Object.hasOwn(object, name);
+  const replacement = wrap(original);
+  object[name] = replacement;
+  return () => {
+    if (object[name] !== replacement) return;
+    if (hadOwnMethod) object[name] = original;
+    else delete object[name];
+  };
+}
 
-  table.updateFontSize();
-  if (table._rowHeight !== originalHeight && firstRow < table.props.getRowCount()) {
-    list.scrollTo(list._getItemPosition(firstRow));
+function installAdaptiveHeights(win, view, table) {
+  const list = table._jsWindow;
+  const body = list.targetElement;
+  const header = body.parentElement.querySelector(".virtualized-table-header");
+  const observer = new win.ResizeObserver(schedule);
+  // Measure the final rendered cells, including changes made by other add-ons.
+  const cellObserver = new win.MutationObserver(schedule);
+  let observed = new Set([body]);
+  let measured = new Map();
+  let rowMap = view._rowMap;
+  let appliedHeights = list.customRowHeights;
+  let layoutKey;
+  let frame = null;
+
+  observer.observe(body);
+
+  function schedule() {
+    if (frame === null && body.classList.contains(ACTIVE_CLASS)) {
+      frame = win.requestAnimationFrame(measureRows);
+    }
   }
-  table._updateWidth();
+
+  function measureRows() {
+    frame = null;
+    if (!body.clientWidth || !body.clientHeight) return;
+
+    const headerCells = [...header.querySelectorAll(".cell")];
+    const nextObserved = new Set([body, ...headerCells]);
+    const nextLayoutKey = JSON.stringify([
+      body.clientWidth, list.itemHeight,
+      ...headerCells.map(cell => [cell.className, cell.getBoundingClientRect().width])
+    ]);
+    let heightsChanged = false;
+    if (layoutKey !== nextLayoutKey) {
+      measured.clear();
+      layoutKey = nextLayoutKey;
+      heightsChanged = true;
+    }
+    if (rowMap !== view._rowMap) {
+      // Indexes change when the list is sorted, filtered or expanded.
+      rowMap = view._rowMap;
+      const remapped = new Map();
+      for (const entry of measured.values()) {
+        const index = rowMap[entry.row.id];
+        if (index !== undefined && view.getRow(index) === entry.row) {
+          remapped.set(index, entry);
+        }
+      }
+      measured = remapped;
+      heightsChanged = true;
+    }
+
+    const columnKeys = new Set(table._getVisibleColumns()
+      .filter(column => isTextColumn(column) && (settings.all || settings.columns.has(column.dataKey)))
+      .map(column => column.dataKey));
+    const visibleRows = [];
+    for (const [index, rowNode] of list._renderedRows) {
+      const row = view.getRow(index);
+      if (!row) continue;
+      const cells = [...rowNode.children].filter(cell =>
+        cell.classList.contains("cell") && [...cell.classList].some(key => columnKeys.has(key)));
+      const texts = cells.map(wrapCell).filter(Boolean);
+      visibleRows.push({ index, row, cells, texts });
+    }
+
+    for (const { index, row, cells, texts } of visibleRows) {
+      let extra = 0;
+      for (const text of texts) {
+        nextObserved.add(text);
+        // Read the clamped text box inside the cell. The cell itself can be
+        // clipped to the current row height until the new height is applied.
+        const textHeight = text.getBoundingClientRect().height;
+        const lineHeight = Number.parseFloat(win.getComputedStyle(text).lineHeight);
+        if (textHeight >= lineHeight * 1.5) {
+          extra = Math.max(extra, Math.ceil(textHeight - lineHeight - 0.02));
+        }
+      }
+      // Keep the row stable while Style swaps its remark label for an editor.
+      const previous = measured.get(index);
+      if (previous?.row === row && cells.some(cell =>
+        cell.classList.contains(REMARK_CELL_CLASS)
+        && cell.querySelector(".remark-text")?.getClientRects().length)) {
+        extra = Math.max(extra, previous.height - list.itemHeight);
+      }
+      if (extra > 0) {
+        const height = list.itemHeight + extra;
+        if (previous?.height !== height || previous.row !== row) {
+          measured.set(index, { row, height });
+          heightsChanged = true;
+        }
+      }
+      else if (measured.delete(index)) {
+        heightsChanged = true;
+      }
+    }
+
+    for (const node of observed) {
+      if (!nextObserved.has(node)) observer.unobserve(node);
+    }
+    for (const node of nextObserved) {
+      if (!observed.has(node)) observer.observe(node);
+    }
+    observed = nextObserved;
+
+    if (!heightsChanged && list.customRowHeights === appliedHeights) return;
+
+    const heights = new Map(table.props.customRowHeights ?? []);
+    for (const [index, { height }] of measured) {
+      heights.set(index, Math.max(heights.get(index) ?? 0, height));
+    }
+    applyHeights([...heights].sort(([a], [b]) => a - b));
+  }
+
+  function applyHeights(heights) {
+    const current = list.customRowHeights;
+    if (current === appliedHeights && heights.length === current.length && heights.every(([index, height], i) =>
+      index === current[i][0] && height === current[i][1])) {
+      return;
+    }
+
+    const anchor = list.getFirstVisibleRow();
+    const offset = Math.max(0, body.scrollTop - list._getItemPosition(anchor));
+    const count = list.getItemCount();
+    const atEnd = body.scrollTop > 0
+      && body.scrollTop + list.getWindowHeight() >= list._getItemPosition(count) - 1;
+    table.updateCustomRowHeights(heights);
+    appliedHeights = list.customRowHeights;
+    // Move existing rows in place so an active editor or selection can survive.
+    for (const [index, row] of list._renderedRows) {
+      row.style.height = (table._customRowHeightMap[index] ?? list.itemHeight) + "px";
+      row.style.top = list._getItemPosition(index) + "px";
+    }
+    if (atEnd) {
+      body.scrollTop = body.scrollHeight;
+    }
+    else if (anchor < count) {
+      const top = list._getItemPosition(anchor);
+      const height = list._getItemPosition(anchor + 1) - top;
+      body.scrollTop = top + Math.min(offset, height - 1);
+    }
+    list.scrollOffset = body.scrollTop;
+    list.render();
+    table._updateWidth();
+  }
+
+  function rowAtOffset(model, offset) {
+    const offsets = model._rowOffsets;
+    const i = model._binarySearchOffsets(offsets, Math.max(0, offset), true);
+    const [index, top] = offsets[i];
+    // A tall row occupies the entire gap before its end offset.
+    const last = (offsets[i + 1]?.[0] ?? model.getItemCount()) - 1;
+    return Math.max(0, Math.min(last, index + Math.floor((offset - top) / model.itemHeight)));
+  }
+
+  const restore = [
+    patchMethod(list, "update", original => function (options) {
+      const heights = options?.customRowHeights ?? this.customRowHeights;
+      const count = this.getItemCount();
+      if (heights.length && heights.at(-1)[0] >= count) {
+        options = { ...options, customRowHeights: heights.filter(([index]) => index < count) };
+      }
+      original.call(this, options);
+      // In Zotero 9.0.2 update() sets the scroll extent with the old offsets.
+      this.innerElem.style.height = this._getItemPosition(count) + "px";
+      this.scrollOffset = this.targetElement.scrollTop;
+    }),
+    patchMethod(list, "_binarySearchOffsets", () => function (offsets, value, byOffset) {
+      // Keep lookup logarithmic as measured rows accumulate.
+      const column = byOffset ? 1 : 0;
+      let low = 0;
+      let high = offsets.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (offsets[mid][column] <= value) low = mid + 1;
+        else high = mid;
+      }
+      return low - 1;
+    }),
+    patchMethod(list, "getFirstVisibleRow", original => function () {
+      return this._rowOffsets.length > 1
+        ? rowAtOffset(this, this.scrollOffset)
+        : original.call(this);
+    }),
+    patchMethod(list, "getLastVisibleRow", original => function () {
+      return this._rowOffsets.length > 1
+        ? rowAtOffset(this, Math.ceil(this.scrollOffset + this.getWindowHeight()) - 1)
+        : original.call(this);
+    })
+  ];
+
+  function clearMeasurements() {
+    if (frame !== null) win.cancelAnimationFrame(frame);
+    frame = null;
+    measured.clear();
+    layoutKey = undefined;
+    for (const node of observed) {
+      if (node !== body) observer.unobserve(node);
+    }
+    observed = new Set([body]);
+    applyHeights(table.props.customRowHeights ?? []);
+  }
+
+  return {
+    refresh() {
+      const active = settings.lines > 1 && (settings.all || settings.columns.size > 0);
+      body.classList.toggle(ACTIVE_CLASS, active);
+      if (active) {
+        body.style.setProperty(LINES_PROPERTY, settings.lines);
+        layoutKey = undefined;
+        cellObserver.observe(list.innerElem, { childList: true, characterData: true, subtree: true });
+      }
+      else {
+        cellObserver.disconnect();
+        body.style.removeProperty(LINES_PROPERTY);
+        clearMeasurements();
+      }
+      table.invalidate();
+      schedule();
+    },
+    cleanup(redraw) {
+      body.classList.remove(ACTIVE_CLASS);
+      body.style.removeProperty(LINES_PROPERTY);
+      cellObserver.disconnect();
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      observer.disconnect();
+      if (redraw) clearMeasurements();
+      for (const restoreMethod of restore.reverse()) restoreMethod();
+      if (redraw) table.invalidate();
+    }
+  };
 }
 
 function setUpWindow(win, state, view) {
   const doc = win.document;
   const table = view.tree;
-  const originalRenderCell = view._renderCell;
-  const originalGetRowHeight = table._getRowHeight;
-  const hadOwnRenderCell = Object.hasOwn(view, "_renderCell");
-  const hadOwnGetRowHeight = Object.hasOwn(table, "_getRowHeight");
-
-  function renderCell(index, data, column, isFirstColumn) {
-    const cell = originalRenderCell.call(this, index, data, column, isFirstColumn);
-    if (settings.lines > 1 && isTextColumn(column)
-      && (settings.all || settings.columns.has(column.dataKey))) {
-      wrapCell(cell);
-    }
-    return cell;
-  }
-
-  function getRowHeight() {
-    const base = originalGetRowHeight.call(this);
-    if (settings.lines === 1 || (!settings.all && !settings.columns.size)) return base;
-
-    const fontSize = this.props.disableFontSizeScaling ? 1 : Zotero.Prefs.get("fontSize");
-    return base + Math.ceil((settings.lines - 1) * this._renderedTextHeight * fontSize);
-  }
+  const heights = installAdaptiveHeights(win, view, table);
 
   const style = doc.createElementNS("http://www.w3.org/1999/xhtml", "style");
   style.textContent = `
-    #zotero-items-tree .virtualized-table-body .${WRAP_CLASS} {
+    #zotero-items-tree .${ACTIVE_CLASS} {
+      overflow-anchor: none;
+    }
+
+    #zotero-items-tree .${ACTIVE_CLASS} .${WRAP_CLASS} {
       display: -webkit-box;
       -webkit-box-orient: vertical;
-      -webkit-line-clamp: var(--zotero-item-list-wrap-lines);
+      -webkit-line-clamp: var(${LINES_PROPERTY});
       min-width: 0;
+      line-height: 1.3333333333333333;
       overflow: hidden;
       overflow-wrap: anywhere;
       text-overflow: clip;
       white-space: normal;
+    }
+
+    #zotero-items-tree .${ACTIVE_CLASS} .${REMARK_CELL_CLASS} {
+      align-self: stretch;
+      height: auto !important;
     }
   `;
   doc.documentElement.append(style);
@@ -141,24 +362,14 @@ function setUpWindow(win, state, view) {
   menu.append(popup);
   doc.getElementById("menu_ToolsPopup").append(menu);
 
-  view._renderCell = renderCell;
-  table._getRowHeight = getRowHeight;
-  state.table = table;
+  state.refresh = heights.refresh;
   state.cleanup = (redraw) => {
-    if (view._renderCell === renderCell) {
-      if (hadOwnRenderCell) view._renderCell = originalRenderCell;
-      else delete view._renderCell;
-    }
-    if (table._getRowHeight === getRowHeight) {
-      if (hadOwnGetRowHeight) table._getRowHeight = originalGetRowHeight;
-      else delete table._getRowHeight;
-    }
     style.remove();
     menu.remove();
-    if (redraw) refreshRows(table);
+    heights.cleanup(redraw);
   };
 
-  refreshRows(table);
+  state.refresh();
 }
 
 function buildMenu(win, popup, view) {
